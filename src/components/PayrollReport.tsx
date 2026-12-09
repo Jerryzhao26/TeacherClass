@@ -4,11 +4,13 @@ import type { PayrollRow } from '../utils/payroll';
 interface Props {
   teacherReportData: PayrollRow[];
   commissionRate: number;
+  unassignedLessons: { count: number; hours: number };
   onCommissionRateChange: (rate: number) => void;
   onTeacherCommissionRateChange: (name: string, rate: number) => void;
   onExport: () => void;
 }
-export function PayrollReport({ teacherReportData, commissionRate, onCommissionRateChange, onTeacherCommissionRateChange, onExport }: Props) {
+export function PayrollReport({ teacherReportData, commissionRate, unassignedLessons, onCommissionRateChange, onTeacherCommissionRateChange, onExport }: Props) {
+  const hasUnassignedLessons = unassignedLessons.count > 0;
   return (
     <div className="space-y-6">
       
@@ -38,7 +40,8 @@ export function PayrollReport({ teacherReportData, commissionRate, onCommissionR
           <button
             id="export-csv-btn"
             onClick={onExport}
-            className="inline-flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold shadow-md shadow-indigo-100 transition cursor-pointer"
+            disabled={hasUnassignedLessons}
+            className="inline-flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold shadow-md shadow-indigo-100 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Download className="w-4 h-4" />
             一键导出薪资结算表 (.csv)
@@ -46,14 +49,21 @@ export function PayrollReport({ teacherReportData, commissionRate, onCommissionR
         </div>
       </div>
 
+      {hasUnassignedLessons && (
+        <p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          当前日期范围内有 {unassignedLessons.count} 节课缺少授课老师（{unassignedLessons.hours.toFixed(1)} 课时），
+          工资表尚未计入这些课时。请到课销明细的「学生考勤」中修正授课老师，再导出报表。
+        </p>
+      )}
+
       {teacherReportData.length === 0 ? (
         <div className="py-12 flex flex-col items-center justify-center text-center space-y-3">
           <div className="bg-slate-100 p-4 rounded-full text-slate-400">
             <FileSpreadsheet className="w-8 h-8" />
           </div>
           <div className="space-y-1">
-            <h4 className="text-sm font-semibold text-slate-800">未检测到任何数据</h4>
-            <p className="text-xs text-slate-400">请导入 Excel 考勤课时后查看报表。</p>
+            <h4 className="text-sm font-semibold text-slate-800">{hasUnassignedLessons ? '暂无已分配教师的结算数据' : '未检测到任何数据'}</h4>
+            {!hasUnassignedLessons && <p className="text-xs text-slate-400">请导入 Excel 考勤课时后查看报表。</p>}
           </div>
         </div>
       ) : (

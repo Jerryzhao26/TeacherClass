@@ -1,5 +1,22 @@
 import type { Lesson } from '../types';
 
+function formatLocalDate(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+export function defaultDateRange(today = new Date()) {
+  const previousMonth = new Date(today.getTime());
+  // Shift on the first day so a date such as March 31 cannot roll back into March.
+  previousMonth.setDate(1);
+  previousMonth.setMonth(previousMonth.getMonth() - 1);
+  const lastDay = new Date(today.getTime());
+  lastDay.setDate(0);
+  previousMonth.setDate(Math.min(today.getDate(), lastDay.getDate()));
+  return { startDate: formatLocalDate(previousMonth), endDate: formatLocalDate(today) };
+}
+
 export function formatExcelDate(serial: number): string {
   // Excel base date is 1899-12-30 due to 1900 leap year bug
   const utc_days = Math.floor(serial - 25569);

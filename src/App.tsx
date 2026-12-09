@@ -27,11 +27,13 @@ import {
   CheckSquare
 } from 'lucide-react';
 import { ClassBlock, Student, Lesson, BonusRule, TeacherBaseRate, SubstitutionRecord, MakeupRecord, AppStateBackup } from './types';
-import { calculateLessonBase, extractClassCode, detectFrequency, detectFrequencyFromLessons, isLikelyForeignTeacher } from './utils/lessonRules';
-import { resolveLessons, calculatePayroll, collectTeacherNames } from './utils/payroll';
+import { calculateLessonBase, defaultDateRange, extractClassCode, detectFrequency, detectFrequencyFromLessons, isLikelyForeignTeacher } from './utils/lessonRules';
+import { resolveLessons, calculatePayroll, collectTeacherNames, summarizeUnassignedLessons } from './utils/payroll';
 import { PayrollReport } from './components/PayrollReport';
 import { applyLessonCorrection } from './utils/corrections';
-import { validateBackup, writeStorageBatch } from './utils/backup';
+import { validateBackup, validateBackupForRestore, writeStorageBatch } from './utils/backup';
+import { readExcelFile } from './utils/excelImport';
+import { serializeCsv } from './utils/csv';
 
 export default function App() {
   // --- STATE ---
@@ -41,21 +43,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'statistics' | 'settings' | 'substitutions' | 'makeups' | 'report'>('statistics');
 
   // Filter dates
-  const [startDate, setStartDate] = useState<string>(() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() - 1);
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  });
-  const [endDate, setEndDate] = useState<string>(() => {
-    const d = new Date();
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  });
+  const [initialDateRange] = useState(() => defaultDateRange());
+  const [startDate, setStartDate] = useState(initialDateRange.startDate);
+  const [endDate, setEndDate] = useState(initialDateRange.endDate);
 
   // Filters for course consumption details table
   const [filterTeacher, setFilterTeacher] = useState<string>('');
@@ -112,7 +102,12 @@ export default function App() {
 
   const notificationTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (notificationTimer.current) clearTimeout(notificationTimer.current); }, []);
-  const importVersion = useRef(0);
+  const excelImport = useRef<AbortController | null>(null);
+  useEffect(() => () => excelImport.current?.abort(), []);
+  const currentImportData = useRef({ classBlocks, substitutionRecords, teacherBaseRates });
+  useEffect(() => {
+    currentImportData.current = { classBlocks, substitutionRecords, teacherBaseRates };
+  }, [classBlocks, substitutionRecords, teacherBaseRates]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // --- LOCAL STORAGE PERSISTENCE ---
@@ -178,54 +173,51 @@ export default function App() {
   }, [classBlocks]);
 
   // --- FILE HANDLING ---
-  const handleFile = (file: File) => {
+  const handleFile = async (file: File) => {
     if (!file) return;
-    const version = ++importVersion.current;
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-      try {
-        const data = new Uint8Array(e.target?.result as ArrayBuffer);
-        const [XLSX, { parseExcelWorkbook }] = await Promise.all([import('xlsx'), import('./utils/parser')]);
-        const workbook = XLSX.read(data, { type: 'array' });
-        const parsedBlocks = parseExcelWorkbook(workbook);
-        if (version !== importVersion.current) return;
+    excelImport.current?.abort();
+    const controller = new AbortController();
+    excelImport.current = controller;
+    try {
+      const parsedBlocks = await readExcelFile(file, controller.signal);
+      if (controller.signal.aborted) return;
 
-        if (parsedBlocks.length === 0) {
-          showAlert('没有在Excel中解析到符合格式的班级课时块，请检查文件。', 'error');
-          return;
-        }
-
-
-        // Auto initialize teacher base rates if they don't exist
-        const uniqueTeachers = Array.from(new Set(parsedBlocks.map(b => b.teacher).filter(Boolean)));
-        const updatedBaseRates = [...teacherBaseRates];
-        uniqueTeachers.forEach(t => {
-          if (!updatedBaseRates.some(r => r.teacherName.trim().toLowerCase() === t.trim().toLowerCase())) {
-            const detectedType = isLikelyForeignTeacher(t) ? '外教' : '中教';
-            updatedBaseRates.push({ teacherName: t, baseRate: 100, teacherType: detectedType }); // Default rate 100 with auto detected type
-          }
-        });
-        writeStorageBatch(localStorage, {
-          course_deduction_class_blocks: JSON.stringify(parsedBlocks),
-          course_deduction_file_name: file.name,
-          course_deduction_base_rates: JSON.stringify(updatedBaseRates)
-        });
-        setClassBlocks(parsedBlocks);
-        setFileName(file.name);
-        setTeacherBaseRates(updatedBaseRates);
-        setSelectedBlockId('');
-        setSelectedLessonId(null);
-        setFilterTeacher(''); setFilterClassCode('');
-        if (fileInputRef.current) fileInputRef.current.value = '';
-
-        showAlert(`成功导入 ${parsedBlocks.length} 个班级，共 ${parsedBlocks.reduce((acc, b) => acc + b.lessons.length, 0)} 节上课记录！`);
-      } catch (err: any) {
-        console.error(err);
-        showAlert(`导入失败：${err.message || '未知错误'}`, 'error');
+      if (parsedBlocks.length === 0) {
+        showAlert('没有在Excel中解析到符合格式的班级课时块，请检查文件。', 'error');
+        return;
       }
-    };
-    reader.onerror = () => showAlert('读取文件失败，请重试。', 'error');
-    reader.readAsArrayBuffer(file);
+
+      // Auto initialize teacher base rates if they don't exist
+      const uniqueTeachers = Array.from(new Set(parsedBlocks.map(b => b.teacher).filter(Boolean)));
+      const updatedBaseRates = [...currentImportData.current.teacherBaseRates];
+      uniqueTeachers.forEach(t => {
+        if (!updatedBaseRates.some(r => r.teacherName.trim().toLowerCase() === t.trim().toLowerCase())) {
+          const detectedType = isLikelyForeignTeacher(t) ? '外教' : '中教';
+          updatedBaseRates.push({ teacherName: t, baseRate: 100, teacherType: detectedType }); // Default rate 100 with auto detected type
+        }
+      });
+      writeStorageBatch(localStorage, {
+        course_deduction_class_blocks: JSON.stringify(parsedBlocks),
+        course_deduction_file_name: file.name,
+        course_deduction_base_rates: JSON.stringify(updatedBaseRates)
+      });
+      setClassBlocks(parsedBlocks);
+      setFileName(file.name);
+      setTeacherBaseRates(updatedBaseRates);
+      setSelectedBlockId('');
+      setSelectedLessonId(null);
+      setFilterTeacher(''); setFilterClassCode('');
+      showAlert(`成功导入 ${parsedBlocks.length} 个班级，共 ${parsedBlocks.reduce((acc, b) => acc + b.lessons.length, 0)} 节上课记录！`);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        showAlert(`导入失败：${error instanceof Error ? error.message : '未知错误'}`, 'error');
+      }
+    } finally {
+      if (excelImport.current === controller) {
+        excelImport.current = null;
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
+    }
   };
 
   const onDragOver = (e: React.DragEvent) => {
@@ -254,7 +246,7 @@ export default function App() {
     if (!window.confirm('确定要清除所有导入的课表数据吗？您的加成和代课配置仍会保留。')) return;
     try {
       writeStorageBatch(localStorage, { course_deduction_class_blocks: '[]', course_deduction_file_name: '' });
-      importVersion.current++;
+      excelImport.current?.abort();
       setClassBlocks([]); setFileName('');
       setSelectedBlockId(''); setSelectedLessonId(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -296,6 +288,7 @@ export default function App() {
 
   // Resolve actual teacher and lesson details taking substitution into account
   const resolvedLessons = useMemo(() => resolveLessons({ classBlocks, substitutionRecords, startDate, endDate, teacherBaseRates }), [classBlocks, substitutionRecords, startDate, endDate, teacherBaseRates]);
+  const unassignedLessons = useMemo(() => summarizeUnassignedLessons(resolvedLessons), [resolvedLessons]);
 
   // Unique list of class codes currently imported
   const uniqueClassCodes = useMemo(() => {
@@ -656,7 +649,7 @@ export default function App() {
     const reader = new FileReader();
     reader.onload = (event) => {
       try {
-        const backup = validateBackup(JSON.parse(event.target?.result as string));
+        const backup = validateBackupForRestore(JSON.parse(event.target?.result as string), currentImportData.current);
         const keys = {
           bonusRules: 'course_deduction_bonus_rules', teacherBaseRates: 'course_deduction_base_rates',
           substitutionRecords: 'course_deduction_substitutions', makeupRecords: 'course_deduction_makeups',
@@ -668,6 +661,7 @@ export default function App() {
           if (backup[field] !== undefined) entries[key] = field === 'fileName' || field === 'commissionRate' ? String(backup[field]) : JSON.stringify(backup[field]);
         });
         writeStorageBatch(localStorage, entries);
+        if (backup.classBlocks || backup.teacherBaseRates) excelImport.current?.abort();
         if (backup.bonusRules) setBonusRules(backup.bonusRules);
         if (backup.teacherBaseRates) setTeacherBaseRates(backup.teacherBaseRates);
         if (backup.substitutionRecords) setSubstitutionRecords(backup.substitutionRecords);
@@ -677,11 +671,15 @@ export default function App() {
         if (backup.commissionRate !== undefined) setCommissionRate(backup.commissionRate);
 
         showAlert('备份中包含的数据已恢复，未包含的数据保持不变。');
-        // Reset file input
-        e.target.value = '';
       } catch (err) {
         showAlert(err instanceof Error ? `恢复失败：${err.message}` : '恢复失败，请检查备份文件。', 'error');
+      } finally {
+        e.target.value = '';
       }
+    };
+    reader.onerror = () => {
+      e.target.value = '';
+      showAlert('读取备份失败，请重试。', 'error');
     };
     reader.readAsText(file);
   };
@@ -741,6 +739,10 @@ export default function App() {
 
   // Export payroll report to CSV
   const handleExportCSV = () => {
+    if (unassignedLessons.count > 0) {
+      showAlert('请先为当前日期范围内所有待分配课次修正授课老师。', 'error');
+      return;
+    }
     if (teacherReportData.length === 0) {
       showAlert('没有数据可以导出，请先导入Excel文件。', 'error');
       return;
@@ -798,19 +800,8 @@ export default function App() {
   };
 
   // Helper for BOM CSV exporting
-  const exportToCSV = (filename: string, headers: string[], rows: any[][]) => {
-    const BOM = '\uFEFF';
-    const csvContent = BOM + [
-      headers.join(','),
-      ...rows.map(row => row.map(val => {
-        const cell = val === null || val === undefined ? '' : String(val);
-        if (cell.includes(',') || cell.includes('"') || cell.includes('\n')) {
-          return `"${cell.replace(/"/g, '""')}"`;
-        }
-        return cell;
-      }).join(','))
-    ].join('\n');
-
+  const exportToCSV = (filename: string, headers: string[], rows: (string | number)[][]) => {
+    const csvContent = serializeCsv(headers, rows);
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -1288,7 +1279,7 @@ export default function App() {
                                     </td>
                                     <td className="px-4 py-3 whitespace-nowrap">
                                       <div className="flex flex-col">
-                                        <span className="font-medium">{item.actualTeacher}</span>
+                                        <span className="font-medium">{item.actualTeacher || '待分配'}</span>
                                         {item.isSubstituted && (
                                           <span className="text-[9px] bg-amber-50 text-amber-700 px-1 py-0.2 rounded border border-amber-200/50 mt-0.5 text-center truncate" title={`代替原任课老师 ${item.block.teacher} 授课`}>
                                             代课自: {item.block.teacher}
@@ -2264,6 +2255,7 @@ export default function App() {
             {/* TAB 4: PAYROLL REPORT */}
             {activeTab === 'report' && (
               <PayrollReport teacherReportData={teacherReportData} commissionRate={commissionRate}
+                unassignedLessons={unassignedLessons}
                 onExport={handleExportCSV}
                 onCommissionRateChange={handleCommissionRateChange}
                 onTeacherCommissionRateChange={handleTeacherCommissionRateChange} />

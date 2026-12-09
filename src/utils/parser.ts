@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import { EXCEL_LIMITS } from './excelLimits';
 import type { ClassBlock, Student, Lesson } from '../types';
 import { formatExcelDate, normalizeDateString, extractClassCode, detectFrequency, detectFrequencyFromLessons, isValidStudentName, isValidDateString } from './lessonRules';
 export * from './lessonRules';
@@ -6,20 +7,37 @@ export * from './lessonRules';
 export function parseExcelWorkbook(workbook: XLSX.WorkBook): ClassBlock[] {
   const classBlocks: ClassBlock[] = [];
   const blockOccurrences = new Map<string, number>();
+  if (workbook.SheetNames.length > EXCEL_LIMITS.sheets) {
+    throw new Error(`Excel 工作表超过 ${EXCEL_LIMITS.sheets} 张，请拆分后重新导入。`);
+  }
 
+  let totalCells = 0;
+  const sheets: { sheetName: string; sheet: XLSX.WorkSheet; rows: number; columns: number }[] = [];
   for (const sheetName of workbook.SheetNames) {
     const sheet = workbook.Sheets[sheetName];
     if (!sheet || !sheet['!ref']) continue;
 
     const range = XLSX.utils.decode_range(sheet['!ref']);
-    const maxRow = range.e.r;
-    const maxCol = range.e.c;
+    // The grid starts at A1, so even an offset range counts the leading rows and columns.
+    const rows = range.e.r + 1;
+    const columns = range.e.c + 1;
+    if (!Number.isSafeInteger(rows) || !Number.isSafeInteger(columns) ||
+        rows < 1 || columns < 1 || rows > EXCEL_LIMITS.rows || columns > EXCEL_LIMITS.columns) {
+      throw new Error(`工作表「${sheetName}」的范围无效或超限（最多 ${EXCEL_LIMITS.rows} 行、${EXCEL_LIMITS.columns} 列）。请缩小范围后重试。`);
+    }
+    totalCells += rows * columns;
+    if (totalCells > EXCEL_LIMITS.cells) {
+      throw new Error(`Excel 各工作表的总范围超过 ${EXCEL_LIMITS.cells} 个单元格，请拆分后重新导入。`);
+    }
+    sheets.push({ sheetName, sheet, rows, columns });
+  }
 
+  for (const { sheetName, sheet, rows, columns } of sheets) {
     // Create 2D grid
     const grid: any[][] = [];
-    for (let r = 0; r <= maxRow; r++) {
+    for (let r = 0; r < rows; r++) {
       const rowData: any[] = [];
-      for (let c = 0; c <= maxCol; c++) {
+      for (let c = 0; c < columns; c++) {
         const cellAddress = XLSX.utils.encode_cell({ r, c });
         const cell = sheet[cellAddress];
         rowData.push(cell ? cell.v : null);
@@ -63,7 +81,10 @@ export function parseExcelWorkbook(workbook: XLSX.WorkBook): ClassBlock[] {
             if (val.includes('：') || val.includes(':')) {
               teacher = val.slice(val.search(/：|:/) + 1).trim();
             } else if (c + 1 < row.length && row[c + 1]) {
-              teacher = String(row[c + 1]).trim();
+              const candidate = String(row[c + 1]).trim();
+              if (!/^(?:班级|老师|时间段|上课时间|时间)(?:\s*[:：]|$)/.test(candidate)) {
+                teacher = candidate;
+              }
             }
             break;
           }
@@ -290,6 +311,9 @@ export function parseExcelWorkbook(workbook: XLSX.WorkBook): ClassBlock[] {
           const finalFrequency = schedule.trim() ? scheduleFrequency : detectFrequencyFromLessons(lessons, scheduleFrequency);
 
           if (className) {
+            if (lessons.length > 0 && !teacher) {
+              throw new Error(`工作表「${sheetName}」第 ${r + 1} 行，班级「${className}」缺少老师姓名。请补齐后重新导入。`);
+            }
             classBlocks.push({
               id: blockId,
               frequencySource: schedule.trim() ? 'schedule' : 'history',

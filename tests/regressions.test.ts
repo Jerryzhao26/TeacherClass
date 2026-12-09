@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import { parseExcelWorkbook } from '../src/utils/parser';
-import { calculateLessonBase, detectFrequency, detectFrequencyFromLessons, normalizeDateString } from '../src/utils/lessonRules';
-import { calculatePayroll, collectTeacherNames, resolveLessons } from '../src/utils/payroll';
+import { calculateLessonBase, defaultDateRange, detectFrequency, detectFrequencyFromLessons, normalizeDateString } from '../src/utils/lessonRules';
+import { calculatePayroll, collectTeacherNames, resolveLessons, summarizeUnassignedLessons } from '../src/utils/payroll';
 import { applyLessonCorrection } from '../src/utils/corrections';
-import { migrateClassBlocks, validateBackup, writeStorageBatch } from '../src/utils/backup';
+import { migrateClassBlocks, validateBackup, validateBackupForRestore, writeStorageBatch } from '../src/utils/backup';
+import { EXCEL_LIMITS } from '../src/utils/excelLimits';
+import { readExcelFile } from '../src/utils/excelImport';
+import { serializeCsv } from '../src/utils/csv';
 import type { ClassBlock, Lesson, TeacherBaseRate, SubstitutionRecord, BonusRule, MakeupRecord } from '../src/types';
 
 const lesson = (overrides: Partial<Lesson> = {}): Lesson => ({
@@ -114,6 +117,30 @@ test('all frequency and lesson-type combinations have their expected base hours'
   assert.deepEqual([calculateLessonBase('once', '中教'), calculateLessonBase('once', '外教'), calculateLessonBase('twice', '中教'), calculateLessonBase('twice', '外教')], [3, 2, 2, 1]);
 });
 
+test('default date range clamps month ends and preserves ordinary dates across year boundaries', () => {
+  const cases = [
+    [new Date(2026, 2, 31, 23, 59), '2026-02-28', '2026-03-31'],
+    [new Date(2024, 2, 31), '2024-02-29', '2024-03-31'],
+    [new Date(2026, 4, 31), '2026-04-30', '2026-05-31'],
+    [new Date(2026, 0, 15), '2025-12-15', '2026-01-15'],
+    [new Date(2026, 2, 10), '2026-02-10', '2026-03-10'],
+  ] as const;
+  for (const [today, startDate, endDate] of cases) {
+    const originalTime = today.getTime();
+    assert.deepEqual(defaultDateRange(today), { startDate, endDate });
+    assert.equal(today.getTime(), originalTime);
+  }
+});
+
+test('Vite development defaults to the loopback interface', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolveConfig } = await import('vite');
+  const config = await resolveConfig({}, 'serve');
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(config.server.host, '127.0.0.1');
+  assert.doesNotMatch(manifest.scripts.dev, /(?:^|\s)--host(?:=|\s|$)/);
+});
+
 test('reset restores original values, including attendance and lesson type', () => {
   const original = lesson({ type: '外教' });
   const modified = applyLessonCorrection(original, { type: '中教', attendedCount: 8, teacherOverride: 'Doris', baseHoursOverride: 4, hoursOverride: 25 });
@@ -141,6 +168,93 @@ test('metadata retains full time and a once-weekly schedule despite extra lesson
   const parsed = parseExcelWorkbook(workbook().wb);
   assert.equal(parsed[0].schedule, '周六 09:00-11:00');
   assert.equal(parsed[0].frequency, 'once');
+});
+
+test('Excel import rejects a class with lessons and a missing or blank teacher', () => {
+  const { rows } = workbook();
+  for (const teacherCell of [null, '老师：   ', '老师']) {
+    const wb = XLSX.utils.book_new();
+    const metadata = [rows[0][0], teacherCell, rows[0][2]];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([metadata, ...rows.slice(1)]), '缺名考勤');
+    assert.throws(() => parseExcelWorkbook(wb), /缺名考勤.*第 1 行.*E1\.260905.*缺少老师姓名/);
+  }
+});
+
+test('Excel import accepts a teacher name in the cell next to its label', () => {
+  const { rows } = workbook();
+  const wb = XLSX.utils.book_new();
+  const metadata = [rows[0][0], '老师', ' Ann ', rows[0][2]];
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([metadata, ...rows.slice(1)]), 'A');
+  assert.equal(parseExcelWorkbook(wb)[0].teacher, 'Ann');
+});
+
+test('imports binary XLSX and legacy XLS files through SheetJS', () => {
+  const { wb } = workbook();
+  for (const bookType of ['xlsx', 'xls'] as const) {
+    const data = new Uint8Array(XLSX.write(wb, { type: 'array', bookType }));
+    const [parsed] = parseExcelWorkbook(XLSX.read(data, { type: 'array' }));
+    assert.equal(parsed.teacher, 'Ann');
+    assert.equal(parsed.lessons[0].dateStr, '2026-10-01');
+    assert.equal(parsed.lessons[0].attendedCount, 1);
+    assert.equal(payroll({ blocks: [parsed] })[0].settlementHours, 6);
+  }
+});
+
+test('Excel import rejects an oversized file before creating a worker', async () => {
+  await assert.rejects(readExcelFile({ size: EXCEL_LIMITS.bytes + 1 } as File, new AbortController().signal), /10 MB/);
+});
+
+test('Excel import terminates its worker when cancelled', async (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+  let terminated = false;
+  class TestWorker {
+    postMessage() {}
+    terminate() { terminated = true; }
+  }
+  Object.defineProperty(globalThis, 'Worker', { configurable: true, value: TestWorker });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'Worker', original);
+    else Reflect.deleteProperty(globalThis, 'Worker');
+  });
+  const controller = new AbortController();
+  const pending = readExcelFile({ size: 1 } as File, controller.signal);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(terminated, true);
+});
+
+test('Excel import checks per-sheet and cumulative bounds before scanning cells', () => {
+  const { wb } = workbook();
+  wb.Sheets.A['!ref'] = XLSX.utils.encode_range({
+    s: { r: EXCEL_LIMITS.rows, c: 0 }, e: { r: EXCEL_LIMITS.rows, c: 0 }
+  });
+  assert.throws(() => parseExcelWorkbook(wb), /范围无效或超限/);
+
+  const oversized = { '!ref': 'A1:CV6000' };
+  const cumulative = { SheetNames: ['A', 'B'], Sheets: { A: oversized, B: oversized } };
+  assert.throws(() => parseExcelWorkbook(cumulative), /总范围超过/);
+  assert.throws(() => parseExcelWorkbook({ SheetNames: Array.from({ length: EXCEL_LIMITS.sheets + 1 }, (_, i) => String(i)), Sheets: {} }), /工作表超过/);
+});
+
+test('CSV protects formula-like text and preserves field boundaries and numeric values', () => {
+  const csv = serializeCsv(['老师姓名', '金额'], [
+    ['=示例', 10], [' +示例', 20], ['-示例', 30], ['\t@示例', 40], ['＝示例', 50],
+    ['张,三"\r李', -60], ['王老师', 70]
+  ]);
+  assert.equal(csv, '\uFEFF老师姓名,金额\r\n\'=示例,10\r\n\' +示例,20\r\n\'-示例,30\r\n\'\t@示例,40\r\n\'＝示例,50\r\n"张,三""\r李",-60\r\n王老师,70');
+});
+
+test('legacy classes keep unassigned hours visible until a teacher is assigned', () => {
+  const { classBlocks: blocks } = validateBackup({ classBlocks: [block({ teacher: ' ', lessons: [
+    lesson({ teacherOverride: '   ' }),
+    lesson({ id: 'outside', dateStr: '2026-10-02' })
+  ] })] });
+  const input = { classBlocks: blocks!, substitutionRecords: [], teacherBaseRates: [], startDate: '2026-10-01', endDate: '2026-10-01' };
+  assert.deepEqual(summarizeUnassignedLessons(resolveLessons(input)), { count: 1, hours: 15 });
+
+  const correctedBlocks = [block({ teacher: '', lessons: [applyLessonCorrection(blocks![0].lessons[0], { teacherOverride: 'Ann' })] })];
+  assert.deepEqual(summarizeUnassignedLessons(resolveLessons({ ...input, classBlocks: correctedBlocks })), { count: 0, hours: 0 });
+  assert.equal(payroll({ blocks: correctedBlocks })[0].settlementHours, 15);
 });
 
 test('explicit twice-weekly schedule survives sparse history', () => {
@@ -195,6 +309,40 @@ test('legacy configuration backups remain valid and absent sections stay absent'
   assert.equal(backup.classBlocks, undefined);
 });
 
+test('backup restore enforces unique record keys and timetable IDs', () => {
+  const current = { classBlocks: [block()], substitutionRecords: [] };
+  const makeup = { id: 'm', dateStr: '2026-10-01', teacherName: 'Ann', hours: 1 };
+  const bonus = { id: 'b', teacherName: 'Ann', classCode: '260905', bonusRate: 5 };
+  const conflictingBackups = [
+    { makeupRecords: [makeup, makeup] },
+    { bonusRules: [bonus, { ...bonus, id: 'b2', teacherName: ' ANN ' }] },
+    { teacherBaseRates: [{ teacherName: 'Ann', baseRate: 100 }, { teacherName: ' ANN ', baseRate: 80 }] },
+    { classBlocks: [block(), block()] },
+    { classBlocks: [block({ lessons: [lesson(), lesson()] })] },
+    { substitutionRecords: [sub, sub] },
+  ];
+  for (const backup of conflictingBackups) assert.throws(() => validateBackupForRestore(backup, current), /重复/);
+});
+
+test('partial backup restore validates the combined timetable and substitution records', () => {
+  const current = { classBlocks: [block()], substitutionRecords: [sub] };
+  const { blockId, lessonId, ...legacy } = sub;
+  assert.deepEqual(validateBackupForRestore({ substitutionRecords: [sub] }, current).substitutionRecords, [sub]);
+  assert.deepEqual(validateBackupForRestore({ substitutionRecords: [legacy] }, { classBlocks: [], substitutionRecords: [] }).substitutionRecords, [legacy]);
+  assert.throws(() => validateBackupForRestore({ classBlocks: [] }, current), /无法唯一匹配/);
+  assert.deepEqual(validateBackupForRestore({ classBlocks: [], substitutionRecords: [] }, current).substitutionRecords, []);
+  for (const fields of [
+    { blockId: 'missing' }, { lessonId: 'missing' }, { lessonId: undefined },
+    { dateStr: '2026-10-02' }, { originalTeacher: 'Bob' }, { classCode: 'other' }, { className: 'other' },
+  ]) {
+    assert.throws(() => validateBackupForRestore({ substitutionRecords: [{ ...sub, ...fields }] }, current), /代课记录/);
+  }
+  assert.throws(() => validateBackupForRestore({ substitutionRecords: [sub, { ...legacy, id: 'legacy' }] }, current), /重复指向同一课次/);
+  assert.throws(() => validateBackupForRestore({ substitutionRecords: [legacy] }, {
+    classBlocks: [block({ lessons: [lesson(), lesson({ id: 'second' })] })], substitutionRecords: []
+  }), /无法唯一匹配/);
+});
+
 test('full backup roundtrip retains corrections, rates and imported records', () => {
   const corrected = block({ lessons: [applyLessonCorrection(lesson(), { teacherOverride: 'Doris', attendedCount: 4 })] });
   const restored = validateBackup(JSON.parse(JSON.stringify({ version: 2, classBlocks: [corrected], fileName: 'October.xlsx', commissionRate: .06,
@@ -246,8 +394,21 @@ test('payroll component renders custom commission rates and calculated pay', asy
   const { PayrollReport } = await import('../src/components/PayrollReport');
   const rows = payroll({ commissionRate: .125 });
   const markup = renderToStaticMarkup(createElement(PayrollReport, { teacherReportData: rows, commissionRate: .125,
+    unassignedLessons: { count: 0, hours: 0 },
     onCommissionRateChange: () => {}, onTeacherCommissionRateChange: () => {}, onExport: () => {} }));
   assert.match(markup, /Ann/);
   assert.match(markup, /12\.5%/);
   assert.match(markup, /187\.5/);
+  assert.doesNotMatch(markup, /id="export-csv-btn"[^>]*\sdisabled=""/);
+});
+
+test('payroll report shows unassigned hours and disables CSV export', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { PayrollReport } = await import('../src/components/PayrollReport');
+  const markup = renderToStaticMarkup(createElement(PayrollReport, { teacherReportData: [], commissionRate: .07,
+    unassignedLessons: { count: 1, hours: 15 },
+    onCommissionRateChange: () => {}, onTeacherCommissionRateChange: () => {}, onExport: () => {} }));
+  assert.match(markup, /缺少授课老师（15\.0 课时）/);
+  assert.match(markup, /id="export-csv-btn"[^>]*\sdisabled=""/);
 });

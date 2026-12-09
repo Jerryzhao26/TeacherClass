@@ -39,7 +39,7 @@ export function resolveLessons({ classBlocks, substitutionRecords, teacherBaseRa
         s.classCode.trim().toLowerCase() === classCode.trim().toLowerCase()
       );
 
-      const actualTeacher = lesson.teacherOverride || (sub ? sub.substituteTeacher : block.teacher);
+      const actualTeacher = lesson.teacherOverride?.trim() || (sub ? sub.substituteTeacher.trim() : block.teacher.trim());
       const isSubstituted = actualTeacher.trim().toLowerCase() !== block.teacher.trim().toLowerCase();
 
       // Determine whether this lesson's type is Chinese or Foreign
@@ -76,6 +76,18 @@ export function resolveLessons({ classBlocks, substitutionRecords, teacherBaseRa
 }
 
 export type ResolvedLesson = ReturnType<typeof resolveLessons>[number];
+
+export function summarizeUnassignedLessons(lessons: ResolvedLesson[]) {
+  let count = 0;
+  let hours = 0;
+  for (const lesson of lessons) {
+    if (!lesson.actualTeacher) {
+      count += 1;
+      hours += lesson.hours;
+    }
+  }
+  return { count, hours };
+}
 
 export function calculatePayroll({ resolvedLessons, teacherBaseRates, uniqueTeachers, bonusRules, makeupRecords, startDate, endDate, commissionRate }: {
  resolvedLessons: ResolvedLesson[]; teacherBaseRates: TeacherBaseRate[]; uniqueTeachers: string[]; bonusRules: BonusRule[]; makeupRecords: MakeupRecord[]; startDate: string; endDate: string; commissionRate: number;
